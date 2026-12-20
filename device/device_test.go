@@ -15,6 +15,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/pprof"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -50,7 +51,7 @@ func uapiCfg(cfg ...string) string {
 
 // genConfigs generates a pair of configs that connect to each other.
 // The configs use distinct, probably-usable ports.
-func genConfigs(tb testing.TB) (cfgs, endpointCfgs [2]string) {
+func genConfigs(tb testing.TB, hybrid bool) (cfgs, endpointCfgs [2]string) {
 	var key1, key2 NoisePrivateKey
 	_, err := rand.Read(key1[:])
 	if err != nil {
@@ -70,6 +71,7 @@ func genConfigs(tb testing.TB) (cfgs, endpointCfgs [2]string) {
 		"protocol_version", "1",
 		"replace_allowed_ips", "true",
 		"allowed_ip", "1.0.0.2/32",
+		"hybrid", strconv.FormatBool(hybrid),
 	)
 	endpointCfgs[0] = uapiCfg(
 		"public_key", hex.EncodeToString(pub2[:]),
@@ -83,6 +85,7 @@ func genConfigs(tb testing.TB) (cfgs, endpointCfgs [2]string) {
 		"protocol_version", "1",
 		"replace_allowed_ips", "true",
 		"allowed_ip", "1.0.0.1/32",
+		"hybrid", strconv.FormatBool(hybrid),
 	)
 	endpointCfgs[1] = uapiCfg(
 		"public_key", hex.EncodeToString(pub1[:]),
@@ -149,8 +152,12 @@ func (pair *testPair) Send(tb testing.TB, ping SendDirection, done chan struct{}
 }
 
 // genTestPair creates a testPair.
-func genTestPair(tb testing.TB, realSocket bool) (pair testPair) {
-	cfg, endpointCfg := genConfigs(tb)
+func genTestPair(tb testing.TB, realSocket bool, hybrid bool, opts ...Option) (pair testPair) {
+	return genTestPairQueues(tb, realSocket, hybrid, 1, opts...)
+}
+
+func genTestPairQueues(tb testing.TB, realSocket bool, hybrid bool, queues int, opts ...Option) (pair testPair) {
+	cfg, endpointCfg := genConfigs(tb, hybrid)
 	var binds [2]conn.Bind
 	if realSocket {
 		binds[0], binds[1] = conn.NewDefaultBind(), conn.NewDefaultBind()
@@ -160,13 +167,13 @@ func genTestPair(tb testing.TB, realSocket bool) (pair testPair) {
 	// Bring up a ChannelTun for each config.
 	for i := range pair {
 		p := &pair[i]
-		p.tun = tuntest.NewChannelTUN()
+		p.tun = tuntest.NewMultiQueueChannelTUN(queues)
 		p.ip = netip.AddrFrom4([4]byte{1, 0, 0, byte(i + 1)})
 		level := LogLevelVerbose
 		if _, ok := tb.(*testing.B); ok && !testing.Verbose() {
 			level = LogLevelError
 		}
-		p.dev = NewDevice(p.tun.TUN(), binds[i], NewLogger(level, fmt.Sprintf("dev%d: ", i)))
+		p.dev = NewDevice(p.tun.TUN(), binds[i], NewLogger(level, fmt.Sprintf("dev%d: ", i)), opts...)
 		if err := p.dev.IpcSet(cfg[i]); err != nil {
 			tb.Errorf("failed to configure device %d: %v", i, err)
 			p.dev.Close()
@@ -209,7 +216,7 @@ func TestPriorityMessageOnEstablishment(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			goroutineLeakCheck(t)
-			pair := genTestPair(t, true)
+			pair := genTestPair(t, true, false)
 			prioritySender, priorityReceiver := pair[0], pair[1]
 			if tc.prioritySenderIsHandshakeInitiator {
 				prioritySender, priorityReceiver = pair[1], pair[0]
@@ -272,9 +279,21 @@ func TestPriorityMessageOnEstablishment(t *testing.T) {
 	}
 }
 
-func TestTwoDevicePing(t *testing.T) {
+func forEachQueueCount(t *testing.T, fn func(t *testing.T, queues int)) {
+	t.Helper()
+	var testQueueCounts = []int{1, 4}
+	for _, queues := range testQueueCounts {
+		t.Run(fmt.Sprintf("queues=%d", queues), func(t *testing.T) {
+			fn(t, queues)
+		})
+	}
+}
+
+func TestTwoDevicePing(t *testing.T) { forEachQueueCount(t, testTwoDevicePing) }
+
+func testTwoDevicePing(t *testing.T, queues int) {
 	goroutineLeakCheck(t)
-	pair := genTestPair(t, true)
+	pair := genTestPairQueues(t, true, false, queues)
 	t.Run("ping 1.0.0.1", func(t *testing.T) {
 		pair.Send(t, Ping, nil)
 	})
@@ -283,13 +302,15 @@ func TestTwoDevicePing(t *testing.T) {
 	})
 }
 
-func TestUpDown(t *testing.T) {
+func TestUpDown(t *testing.T) { forEachQueueCount(t, testUpDown) }
+
+func testUpDown(t *testing.T, queues int) {
 	goroutineLeakCheck(t)
 	const itrials = 50
 	const otrials = 10
 
 	for n := 0; n < otrials; n++ {
-		pair := genTestPair(t, false)
+		pair := genTestPairQueues(t, false, false, queues)
 		for i := range pair {
 			for k := range pair[i].dev.peers.keyMap {
 				pair[i].dev.IpcSet(fmt.Sprintf("public_key=%s\npersistent_keepalive_interval=1\n", hex.EncodeToString(k[:])))
@@ -322,8 +343,10 @@ func TestUpDown(t *testing.T) {
 
 // TestConcurrencySafety does other things concurrently with tunnel use.
 // It is intended to be used with the race detector to catch data races.
-func TestConcurrencySafety(t *testing.T) {
-	pair := genTestPair(t, true)
+func TestConcurrencySafety(t *testing.T) { forEachQueueCount(t, testConcurrencySafety) }
+
+func testConcurrencySafety(t *testing.T, queues int) {
+	pair := genTestPairQueues(t, true, false, queues)
 	done := make(chan struct{})
 
 	const warmupIters = 10
@@ -404,7 +427,7 @@ func TestConcurrencySafety(t *testing.T) {
 }
 
 func BenchmarkLatency(b *testing.B) {
-	pair := genTestPair(b, true)
+	pair := genTestPair(b, true, false)
 
 	// Establish a connection.
 	pair.Send(b, Ping, nil)
@@ -418,7 +441,7 @@ func BenchmarkLatency(b *testing.B) {
 }
 
 func BenchmarkThroughput(b *testing.B) {
-	pair := genTestPair(b, true)
+	pair := genTestPair(b, true, false)
 
 	// Establish a connection.
 	pair.Send(b, Ping, nil)
@@ -462,7 +485,7 @@ func BenchmarkThroughput(b *testing.B) {
 }
 
 func BenchmarkUAPIGet(b *testing.B) {
-	pair := genTestPair(b, true)
+	pair := genTestPair(b, true, false)
 	pair.Send(b, Ping, nil)
 	pair.Send(b, Pong, nil)
 	b.ReportAllocs()
@@ -517,7 +540,7 @@ type fakeTUNDeviceSized struct {
 }
 
 func (t *fakeTUNDeviceSized) File() *os.File { return nil }
-func (t *fakeTUNDeviceSized) Read(bufs [][]byte, sizes []int, offset int) (n int, err error) {
+func (t *fakeTUNDeviceSized) Read(slab []byte, packets []tun.ReadPacket) (n int, err error) {
 	return 0, nil
 }
 func (t *fakeTUNDeviceSized) Write(bufs [][]byte, offset int) (int, error) { return 0, nil }
@@ -552,5 +575,182 @@ func TestBatchSize(t *testing.T) {
 	d.tun.device = &fakeTUNDeviceSized{128}
 	if want, got := 128, d.BatchSize(); got != want {
 		t.Errorf("expected batch size %d, got %d", want, got)
+	}
+}
+
+// BenchmarkQueueOutboundIfRunning benchmarks [Peer.queueOutboundIfRunning]
+// alongside alternative approaches.
+func BenchmarkQueueOutboundIfRunning(b *testing.B) {
+	p := &Peer{device: &Device{}}
+	p.runningState.isRunning.Store(true)
+	elems := &QueueOutboundElementsContainer{}
+	initChannels := func(b *testing.B) {
+		p.device.queue.encryption = &outboundQueue{c: make(chan *QueueOutboundElementsContainer, b.N)}
+		p.queue.outbound = make(chan *QueueOutboundElementsContainer, b.N)
+	}
+
+	b.Run("queueOutboundIfRunning", func(b *testing.B) {
+		initChannels(b)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			p.queueOutboundIfRunning(elems)
+		}
+	})
+
+	// This is equivalent to the logic that preceded [Peer.queueOutboundIfRunning].
+	// The atomic load raced with [Peer.Stop], making it deadlock and leak
+	// prone.
+	b.Run("racey-load-bare-write", func(b *testing.B) {
+		initChannels(b)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if p.runningState.isRunning.Load() {
+				elems.filling.Add(1)
+				p.queue.outbound <- elems
+				p.device.queue.encryption.c <- elems
+			}
+		}
+	})
+
+	// Adding a select{} is a valid and correct alternative approach to
+	// [Peer.queueOutboundIfRunning], but select{} with multi-channel cases
+	// tends to underperform the atomics-based approach.
+	b.Run("2-channel-select", func(b *testing.B) {
+		initChannels(b)
+		closedCh := make(chan struct{})
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			elems.filling.Add(1)
+			select {
+			case p.queue.outbound <- elems:
+			case <-closedCh:
+			}
+			p.device.queue.encryption.c <- elems
+		}
+	})
+}
+
+func TestDeviceConfig(t *testing.T) {
+	c := defaultConfig()
+	if c.queueStagedSize != DefaultQueueStagedSize ||
+		c.queueOutboundSize != DefaultQueueOutboundSize ||
+		c.queueInboundSize != DefaultQueueInboundSize ||
+		c.queueHandshakeSize != DefaultQueueHandshakeSize ||
+		c.queueStagedGlobalLimit != DefaultQueueStagedGlobalLimit {
+		t.Fatalf("default device config: %+v", c)
+	}
+
+}
+
+func TestDeviceOptions(t *testing.T) {
+	c := defaultConfig()
+	opts := []Option{
+		WithQueueStagedSize(1),
+		WithQueueOutboundSize(2),
+		WithQueueInboundSize(3),
+		WithQueueHandshakeSize(4),
+		WithPeerQueueOutboundSize(5),
+		WithPeerQueueInboundSize(6),
+		WithQueueStagedGlobalLimit(7),
+	}
+	for _, opt := range opts {
+		opt.apply(&c)
+	}
+	if c.queueStagedSize != 1 ||
+		c.queueOutboundSize != 2 ||
+		c.queueInboundSize != 3 ||
+		c.queueHandshakeSize != 4 ||
+		c.peerQueueOutboundSize != 5 ||
+		c.peerQueueInboundSize != 6 ||
+		c.queueStagedGlobalLimit != 7 {
+		t.Fatalf("configured device config: %+v", c)
+	}
+}
+
+func TestDeviceOptionsResolve(t *testing.T) {
+	c := defaultConfig()
+	opts := []Option{
+		WithPeerQueueOutboundSize(5),
+		WithPeerQueueInboundSize(6),
+		WithQueueStagedSize(1),
+		WithQueueOutboundSize(2),
+		WithQueueInboundSize(3),
+		WithQueueHandshakeSize(4),
+	}
+	for _, opt := range opts {
+		opt.apply(&c)
+	}
+	c.resolve()
+	if c.queueStagedSize != 1 ||
+		c.queueOutboundSize != 2 ||
+		c.queueInboundSize != 3 ||
+		c.queueHandshakeSize != 4 ||
+		c.peerQueueOutboundSize != 5 ||
+		c.peerQueueInboundSize != 6 {
+		t.Fatalf("resolved device config: %+v", c)
+	}
+}
+
+func TestPopulatePoolsPacketBufs(t *testing.T) {
+	wantSingleSmallSize := singlePacketSlabSize
+	wantSingleDistinct := singlePacketSlabSize >= minPacketBufSizeForDistinctSmallPool
+	if wantSingleDistinct {
+		wantSingleSmallSize = smallPacketBufSize
+	}
+
+	tests := []struct {
+		name           string
+		batchSize      int
+		wantDistinct   bool
+		wantPacketSize int
+		wantSmallSize  int
+	}{
+		{
+			name:           "single",
+			batchSize:      1,
+			wantDistinct:   wantSingleDistinct,
+			wantPacketSize: singlePacketSlabSize,
+			wantSmallSize:  wantSingleSmallSize,
+		},
+		{
+			name:           "batched",
+			batchSize:      2,
+			wantDistinct:   true,
+			wantPacketSize: batchingSlabSize,
+			wantSmallSize:  smallPacketBufSize,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			device := new(Device)
+			device.net.bind = &fakeBindSized{size: tt.batchSize}
+			device.tun.device = &fakeTUNDeviceSized{size: tt.batchSize}
+			device.PopulatePools()
+
+			if got := device.hasDistinctSmallPacketBufPool(); got != tt.wantDistinct {
+				t.Fatalf("distinct small pool = %v, want %v", got, tt.wantDistinct)
+			}
+
+			buf := device.getPacketBuf()
+			gotPacketSize := len(buf.slab)
+			buf.decRef()
+
+			buf = device.getSmallPacketBuf()
+			gotSmallSize := len(buf.slab)
+			buf.decRef()
+
+			if gotPacketSize != tt.wantPacketSize {
+				t.Errorf("packet buffer size = %d, want %d",
+					gotPacketSize, tt.wantPacketSize)
+			}
+			if gotSmallSize != tt.wantSmallSize {
+				t.Errorf("small packet buffer size = %d, want %d",
+					gotSmallSize, tt.wantSmallSize)
+			}
+		})
 	}
 }
